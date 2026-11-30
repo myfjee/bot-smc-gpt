@@ -1,2 +1,4 @@
-openai>=1.50.0
-requests>=2.31.0
+
+requests
+openai
+pandas
