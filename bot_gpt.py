@@ -24,8 +24,13 @@ TIMEFRAMES = {
 }
 
 
+
 def send_telegram(message):
+    if not TG_TOKEN or not TG_CHAT:
+        raise ValueError("TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID kosong")
+
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+
     response = requests.post(
         url,
         data={
@@ -34,7 +39,12 @@ def send_telegram(message):
         },
         timeout=20
     )
-    response.raise_for_status()
+
+    if not response.ok:
+        raise RuntimeError(
+            f"Telegram Error {response.status_code}: {response.text}"
+        )
+
 
 
 def get_candles(interval, minutes):
