@@ -13,7 +13,7 @@ TD_KEY = os.getenv("TWELVEDATA_API_KEY")
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TG_CHAT = os.getenv("TELEGRAM_CHAT_ID")
 AI_KEY = os.getenv("OPENAI_API_KEY")
-AI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.5")
+AI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.1-sol")
 
 SYMBOL = "XAU/USD"
 TIMEFRAMES = {
