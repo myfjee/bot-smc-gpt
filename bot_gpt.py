@@ -1,418 +1,504 @@
 
 import os
 import json
+import csv
+import logging
+from datetime import datetime, timezone
+
 import requests
-from datetime import datetime, timezone, timedelta
+import pandas as pd
 from openai import OpenAI
 
-# ==================================
-# BRE SMC GPT - XAUUSD SCANNER
-# ==================================
+# BRE SMC GPT - analisis dan simulasi, bukan auto trading.
 
-TD_KEY = os.getenv("TWELVEDATA_API_KEY")
-TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TG_CHAT = os.getenv("TELEGRAM_CHAT_ID")
-AI_KEY = os.getenv("OPENAI_API_KEY")
-AI_MODEL = os.getenv("OPENAI_MODEL", "gpt-6.1-sol")
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna").strip()
+SYMBOL = os.getenv("YAHOO_SYMBOL", "XAUUSD=X").strip()
 
-SYMBOL = "XAU/USD"
-TIMEFRAMES = {
-    "H4": ("4h", 240),
-    "H1": ("1h", 60),
-    "M15": ("15min", 15),
-    "M5": ("5min", 5)
-}
+STATE_FILE = "state_gpt.json"
+SIGNALS_FILE = "signals_gpt.csv"
+HISTORY_FILE = "history_gpt.csv"
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("BRE-SMC")
 
 
+def now_text():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
-def send_telegram(message):
-    if not TG_TOKEN or not TG_CHAT:
-        raise ValueError("TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID kosong")
 
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {
+            "signal_count": 0,
+            "last_signal_key": "",
+            "open_trades": []
+        }
 
-    response = requests.post(
-        url,
-        data={
-            "chat_id": TG_CHAT,
-            "text": message
-        },
-        timeout=20
-    )
 
-    if not response.ok:
-        raise RuntimeError(
-            f"Telegram Error {response.status_code}: {response.text}"
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+
+
+def telegram(message):
+    if not TOKEN or not CHAT_ID:
+        raise RuntimeError("Token Telegram atau Chat ID belum diisi.")
+
+    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
+    for start in range(0, len(message), 3900):
+        part = message[start:start + 3900]
+
+        response = requests.post(
+            url,
+            data={
+                "chat_id": CHAT_ID,
+                "text": part,
+                "disable_web_page_preview": True
+            },
+            timeout=25
         )
 
+        try:
+            result = response.json()
+        except ValueError:
+            result = {"description": response.text[:500]}
+
+        if not response.ok or not result.get("ok"):
+            raise RuntimeError(
+                f"Telegram HTTP {response.status_code}: {result}"
+            )
 
 
-def get_candles(interval, minutes):
-    url = "https://api.twelvedata.com/time_series"
+def get_candles(interval, period):
+    url = (
+        "https://query1.finance.yahoo.com/v8/finance/chart/"
+        + SYMBOL
+    )
 
     response = requests.get(
         url,
         params={
-            "symbol": SYMBOL,
             "interval": interval,
-            "outputsize": 100,
-            "timezone": "UTC",
-            "order": "ASC",
-            "apikey": TD_KEY
+            "range": period
         },
+        headers={"User-Agent": "Mozilla/5.0"},
         timeout=30
     )
+    response.raise_for_status()
 
     data = response.json()
+    result = (data.get("chart", {}).get("result") or [None])[0]
 
-    if "values" not in data:
-        raise Exception(data.get("message", "Data candle tidak tersedia"))
-
-    candles = []
-
-    for item in data["values"]:
-        candle_time = datetime.fromisoformat(
-            item["datetime"].replace("Z", "+00:00")
+    if result is None:
+        raise RuntimeError(
+            f"Yahoo tidak memberi data: {data.get('chart', {}).get('error')}"
         )
 
-        if candle_time.tzinfo is None:
-            candle_time = candle_time.replace(tzinfo=timezone.utc)
+    timestamps = result.get("timestamp") or []
+    quote = result["indicators"]["quote"][0]
 
-        candle_time = candle_time.astimezone(timezone.utc)
+    rows = []
 
-        # Abaikan candle yang belum selesai
-        if candle_time + timedelta(minutes=minutes) > datetime.now(timezone.utc):
+    for i, stamp in enumerate(timestamps):
+        values = [
+            quote.get(key, [None] * len(timestamps))[i]
+            for key in ["open", "high", "low", "close", "volume"]
+        ]
+
+        if any(value is None for value in values[:4]):
             continue
 
-        candles.append({
-            "time": candle_time.isoformat(),
-            "open": float(item["open"]),
-            "high": float(item["high"]),
-            "low": float(item["low"]),
-            "close": float(item["close"])
+        rows.append({
+            "time": pd.to_datetime(stamp, unit="s", utc=True),
+            "open": float(values[0]),
+            "high": float(values[1]),
+            "low": float(values[2]),
+            "close": float(values[3]),
+            "volume": float(values[4] or 0)
         })
 
-    if len(candles) < 20:
-        raise Exception("Jumlah candle belum mencukupi")
+    if not rows:
+        raise RuntimeError("Data candle kosong dari Yahoo Finance.")
 
-    return candles
+    df = pd.DataFrame(rows).set_index("time").sort_index()
+    return df
 
 
-def get_structure(candles):
+def closed_candles(df, minutes):
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=minutes)
+    return df[df.index <= cutoff].copy()
+
+
+def make_h4(h1):
+    result = h1.resample(
+        "4h", label="right", closed="right"
+    ).agg({
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+        "volume": "sum"
+    }).dropna()
+
+    boundary = pd.Timestamp.now(tz="UTC").floor("4h")
+    return result[result.index <= boundary]
+
+
+def get_pivots(df):
     highs = []
     lows = []
 
-    for i in range(2, len(candles) - 2):
-        if candles[i]["high"] > max(
-            candles[j]["high"]
-            for j in range(i - 2, i + 3) if j != i
-        ):
-            highs.append((i, candles[i]["high"]))
+    h = df["high"].tolist()
+    l = df["low"].tolist()
 
-        if candles[i]["low"] < min(
-            candles[j]["low"]
-            for j in range(i - 2, i + 3) if j != i
-        ):
-            lows.append((i, candles[i]["low"]))
+    for i in range(2, len(df) - 2):
+        if h[i] == max(h[i-2:i+3]):
+            highs.append(h[i])
+
+        if l[i] == min(l[i-2:i+3]):
+            lows.append(l[i])
+
+    return highs, lows
+
+
+def get_bias(df):
+    if len(df) < 30:
+        return "NEUTRAL"
+
+    highs, lows = get_pivots(df)
 
     if len(highs) < 2 or len(lows) < 2:
-        return "NETRAL", "BELUM ADA BOS"
+        return "NEUTRAL"
 
-    bullish = (
-        highs[-1][1] > highs[-2][1]
-        and lows[-1][1] > lows[-2][1]
-    )
+    if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
+        return "BULLISH"
 
-    bearish = (
-        highs[-1][1] < highs[-2][1]
-        and lows[-1][1] < lows[-2][1]
-    )
+    if highs[-1] < highs[-2] and lows[-1] < lows[-2]:
+        return "BEARISH"
 
-    last_close = candles[-1]["close"]
-
-    if bullish:
-        bias = "BULLISH"
-    elif bearish:
-        bias = "BEARISH"
-    else:
-        bias = "NETRAL"
-
-    if last_close > highs[-1][1]:
-        structure = "BOS BULLISH"
-    elif last_close < lows[-1][1]:
-        structure = "BOS BEARISH"
-    else:
-        structure = "BELUM ADA BOS"
-
-    return bias, structure
+    return "NEUTRAL"
 
 
-def get_sweep(candles):
-    previous = candles[-11:-1]
-    last = candles[-1]
+def get_atr(df):
+    previous = df["close"].shift(1)
 
-    previous_low = min(c["low"] for c in previous)
-    previous_high = max(c["high"] for c in previous)
+    ranges = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - previous).abs(),
+        (df["low"] - previous).abs()
+    ], axis=1).max(axis=1)
 
-    if last["low"] < previous_low and last["close"] > previous_low:
-        return "BULLISH LIQUIDITY SWEEP", last["low"]
+    value = ranges.rolling(14).mean().iloc[-1]
 
-    if last["high"] > previous_high and last["close"] < previous_high:
-        return "BEARISH LIQUIDITY SWEEP", last["high"]
+    if pd.isna(value) or value <= 0:
+        value = (df["high"] - df["low"]).tail(14).mean()
 
-    return "TIDAK ADA SWEEP", None
-
-
-def get_fvg(candles):
-    a = candles[-3]
-    c = candles[-1]
-
-    if c["low"] > a["high"]:
-        return "BULLISH FVG"
-
-    if c["high"] < a["low"]:
-        return "BEARISH FVG"
-
-    return "TIDAK ADA FVG"
+    return float(value)
 
 
-def get_order_block(candles, direction):
-    recent = candles[-8:-1]
+def liquidity_sweep(df):
+    if len(df) < 22:
+        return None
 
-    if direction == "BUY":
-        for candle in reversed(recent):
-            if candle["close"] < candle["open"]:
-                return "BULLISH OB"
+    previous = df.iloc[-21:-1]
+    last = df.iloc[-1]
 
-    if direction == "SELL":
-        for candle in reversed(recent):
-            if candle["close"] > candle["open"]:
-                return "BEARISH OB"
+    old_low = previous["low"].min()
+    old_high = previous["high"].max()
 
-    return "TIDAK ADA OB"
+    if last["low"] < old_low and last["close"] > old_low:
+        return "BUY"
+
+    if last["high"] > old_high and last["close"] < old_high:
+        return "SELL"
+
+    return None
 
 
-def analyze_market(data):
-    h4_bias, h4_structure = get_structure(data["H4"])
-    h1_bias, h1_structure = get_structure(data["H1"])
+def structure_break(df):
+    if len(df) < 14:
+        return None
 
-    m15_bias, m15_structure = get_structure(data["M15"])
-    m5_bias, m5_structure = get_structure(data["M5"])
+    previous = df.iloc[-13:-1]
+    last = df.iloc[-1]
 
-    m15_sweep, m15_sweep_price = get_sweep(data["M15"])
-    m5_sweep, m5_sweep_price = get_sweep(data["M5"])
+    if last["close"] > previous["high"].max():
+        return "BUY"
 
-    m15_fvg = get_fvg(data["M15"])
-    m5_fvg = get_fvg(data["M5"])
+    if last["close"] < previous["low"].min():
+        return "SELL"
 
-    direction = "WAIT"
-    reason = []
+    return None
 
-    if h4_bias == "BULLISH" and h1_bias == "BULLISH":
-        direction = "BUY"
 
-    elif h4_bias == "BEARISH" and h1_bias == "BEARISH":
-        direction = "SELL"
+def has_fvg(df, direction):
+    if len(df) < 3:
+        return False
+
+    first = df.iloc[-3]
+    last = df.iloc[-1]
 
     if direction == "BUY":
-        sweep_ok = (
-            m15_sweep == "BULLISH LIQUIDITY SWEEP"
-            or m5_sweep == "BULLISH LIQUIDITY SWEEP"
-        )
+        return last["low"] > first["high"]
 
-        structure_ok = (
-            m5_structure == "BOS BULLISH"
-            or m15_structure == "BOS BULLISH"
-        )
+    return last["high"] < first["low"]
 
-        zone_ok = (
-            m5_fvg == "BULLISH FVG"
-            or m15_fvg == "BULLISH FVG"
-            or get_order_block(data["M5"], "BUY") == "BULLISH OB"
-        )
 
-        if not sweep_ok:
-            reason.append("Belum ada bullish liquidity sweep")
-        if not structure_ok:
-            reason.append("Belum ada bullish BOS")
-        if not zone_ok:
-            reason.append("Belum ada zona FVG/OB bullish")
+def has_order_block(df, direction):
+    recent = df.iloc[-9:-1]
 
-        if not (sweep_ok and structure_ok and zone_ok):
-            direction = "WAIT"
+    for _, candle in recent.iloc[::-1].iterrows():
+        if direction == "BUY" and candle["close"] < candle["open"]:
+            return True
 
-    elif direction == "SELL":
-        sweep_ok = (
-            m15_sweep == "BEARISH LIQUIDITY SWEEP"
-            or m5_sweep == "BEARISH LIQUIDITY SWEEP"
-        )
+        if direction == "SELL" and candle["close"] > candle["open"]:
+            return True
 
-        structure_ok = (
-            m5_structure == "BOS BEARISH"
-            or m15_structure == "BOS BEARISH"
-        )
+    return False
 
-        zone_ok = (
-            m5_fvg == "BEARISH FVG"
-            or m15_fvg == "BEARISH FVG"
-            or get_order_block(data["M5"], "SELL") == "BEARISH OB"
-        )
 
-        if not sweep_ok:
-            reason.append("Belum ada bearish liquidity sweep")
-        if not structure_ok:
-            reason.append("Belum ada bearish BOS")
-        if not zone_ok:
-            reason.append("Belum ada zona FVG/OB bearish")
+def analyze(h4, h1, m15, m5):
+    bias4 = get_bias(h4)
+    bias1 = get_bias(h1)
 
-        if not (sweep_ok and structure_ok and zone_ok):
-            direction = "WAIT"
+    price = float(m5["close"].iloc[-1])
 
-    else:
-        reason.append("Arah H4 dan H1 belum sejalan")
+    sweep = liquidity_sweep(m15) or liquidity_sweep(m5)
+    bos = structure_break(m5) or structure_break(m15)
 
-    entry = data["M5"][-1]["close"]
-    sl = None
-    tp = None
+    direction = None
 
-    if direction == "BUY":
-        sweep_prices = [
-            p for p in [m15_sweep_price, m5_sweep_price]
-            if p is not None
-        ]
-        sl = min(sweep_prices) if sweep_prices else None
+    if bias4 == "BULLISH" and bias1 == "BULLISH":
+        if sweep == "BUY" and bos == "BUY":
+            direction = "BUY"
 
-        if sl is None or sl >= entry:
-            direction = "WAIT"
-            reason.append("Stop loss BUY tidak valid")
-        else:
-            risk = entry - sl
-            tp = entry + (risk * 2)
+    if bias4 == "BEARISH" and bias1 == "BEARISH":
+        if sweep == "SELL" and bos == "SELL":
+            direction = "SELL"
 
-    elif direction == "SELL":
-        sweep_prices = [
-            p for p in [m15_sweep_price, m5_sweep_price]
-            if p is not None
-        ]
-        sl = max(sweep_prices) if sweep_prices else None
+    fvg = has_fvg(m5, direction) if direction else False
+    ob = has_order_block(m5, direction) if direction else False
 
-        if sl is None or sl <= entry:
-            direction = "WAIT"
-            reason.append("Stop loss SELL tidak valid")
-        else:
-            risk = sl - entry
-            tp = entry - (risk * 2)
-
-    return {
-        "signal": direction,
-        "entry": entry if direction != "WAIT" else None,
-        "sl": sl if direction != "WAIT" else None,
-        "tp": tp if direction != "WAIT" else None,
-        "h4": h4_bias,
-        "h1": h1_bias,
-        "m15": m15_bias,
-        "m5": m5_bias,
-        "h4_structure": h4_structure,
-        "h1_structure": h1_structure,
-        "m15_structure": m15_structure,
-        "m5_structure": m5_structure,
-        "m15_sweep": m15_sweep,
-        "m5_sweep": m5_sweep,
-        "m15_fvg": m15_fvg,
-        "m5_fvg": m5_fvg,
-        "reason": reason
+    result = {
+        "signal": "WAIT",
+        "price": price,
+        "h4": bias4,
+        "h1": bias1,
+        "sweep": sweep or "Tidak ada",
+        "bos": bos or "Tidak ada",
+        "fvg": fvg,
+        "ob": ob,
+        "reason": "Konfirmasi SMC belum lengkap."
     }
 
+    if direction and (fvg or ob):
+        risk = max(get_atr(m5) * 1.5, price * 0.001)
 
-def ask_gpt(result):
-    if not AI_KEY:
-        return "Analisis GPT tidak tersedia: OPENAI_API_KEY belum diatur."
+        if direction == "BUY":
+            sl = price - risk
+            tp1 = price + risk * 1.5
+            tp2 = price + risk * 2
+        else:
+            sl = price + risk
+            tp1 = price - risk * 1.5
+            tp2 = price - risk * 2
 
-    try:
-        client = OpenAI(api_key=AI_KEY)
+        result.update({
+            "signal": direction,
+            "sl": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "reason": "Bias H4/H1 selaras, sweep dan BOS searah, FVG atau OB terdeteksi."
+        })
 
-        response = client.responses.create(
-            model=AI_MODEL,
-            instructions=(
-                "Kamu adalah analis XAUUSD berbasis SMC. "
-                "Jelaskan data yang diberikan dengan bahasa Indonesia sederhana. "
-                "Jangan mengarang harga, jangan mengubah sinyal rule-based, "
-                "dan jangan menyuruh membuka transaksi jika status WAIT. "
-                "Berikan ringkasan singkat tentang struktur, liquidity, dan risiko."
-            ),
-            input=json.dumps(result, ensure_ascii=False)
-        )
+    return result
 
-        return response.output_text
 
-    except Exception as e:
-        return f"Analisis GPT gagal: {str(e)[:250]}"
+def ask_gpt(result, candle_time):
+    if not API_KEY:
+        return "OPENAI_API_KEY belum diisi."
+
+    client = OpenAI(api_key=API_KEY)
+
+    prompt = (
+        "Kamu analis XAUUSD dengan pendekatan SMC. "
+        "Jelaskan data berikut dalam bahasa Indonesia yang mudah dipahami. "
+        "Jangan mengubah sinyal BUY, SELL, atau WAIT dari sistem. "
+        "Jangan mengarang harga atau berita. Maksimal 4 kalimat. "
+        "Sebutkan alasan dan risiko. Ini analisis edukasi, bukan kepastian. "
+        f"Waktu candle M5: {candle_time}. "
+        f"Data: {json.dumps(result, ensure_ascii=False)}"
+    )
+
+    response = client.responses.create(
+        model=MODEL,
+        input=prompt,
+        max_output_tokens=220
+    )
+
+    return response.output_text.strip()
+
+
+def write_csv(filename, row, fields):
+    exists = os.path.exists(filename)
+
+    with open(filename, "a", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+
+        if not exists:
+            writer.writeheader()
+
+        writer.writerow(row)
+
+
+def evaluate_trades(state, m5):
+    remaining = []
+
+    for trade in state.get("open_trades", []):
+        later = m5[m5.index.astype(str) > trade["time"]]
+        outcome = None
+
+        for stamp, candle in later.iterrows():
+            if trade["direction"] == "BUY":
+                hit_sl = candle["low"] <= trade["sl"]
+                hit_tp = candle["high"] >= trade["tp1"]
+            else:
+                hit_sl = candle["high"] >= trade["sl"]
+                hit_tp = candle["low"] <= trade["tp1"]
+
+            if hit_sl and hit_tp:
+                outcome = "AMBIGUOUS"
+                break
+
+            if hit_sl:
+                outcome = "SL"
+                break
+
+            if hit_tp:
+                outcome = "TP1"
+                break
+
+        if outcome:
+            write_csv(
+                HISTORY_FILE,
+                {
+                    "signal_time": trade["time"],
+                    "direction": trade["direction"],
+                    "entry": trade["entry"],
+                    "sl": trade["sl"],
+                    "tp1": trade["tp1"],
+                    "result": outcome
+                },
+                ["signal_time", "direction", "entry", "sl", "tp1", "result"]
+            )
+        else:
+            remaining.append(trade)
+
+    state["open_trades"] = remaining
 
 
 def main():
-    if not all([TD_KEY, TG_TOKEN, TG_CHAT]):
-        raise Exception("Secret Twelve Data atau Telegram belum lengkap")
+    state = load_state()
 
     try:
-        data = {}
+        m5 = closed_candles(get_candles("5m", "5d"), 5)
+        m15 = closed_candles(get_candles("15m", "1mo"), 15)
+        h1 = closed_candles(get_candles("60m", "3mo"), 60)
+        h4 = make_h4(h1)
 
-        for name, settings in TIMEFRAMES.items():
-            interval, minutes = settings
-            data[name] = get_candles(interval, minutes)
+        if min(len(m5), len(m15), len(h1), len(h4)) < 35:
+            raise RuntimeError("Candle belum cukup untuk analisis.")
 
-        result = analyze_market(data)
-        gpt_text = ask_gpt(result)
+        evaluate_trades(state, m5)
 
-        now = datetime.now(timezone.utc).strftime("%d-%m-%Y %H:%M UTC")
-
-        message = f"""
-BRE SMC GPT
-XAUUSD MARKET REPORT
-
-Waktu: {now}
-
-SIGNAL: {result['signal']}
-
-HARGA TERAKHIR: {result['entry'] if result['entry'] is not None else data['M5'][-1]['close']}
-
-ENTRY: {result['entry'] if result['entry'] is not None else '-'}
-STOP LOSS: {result['sl'] if result['sl'] is not None else '-'}
-TAKE PROFIT: {result['tp'] if result['tp'] is not None else '-'}
-
-MULTI TIMEFRAME
-H4: {result['h4']} | {result['h4_structure']}
-H1: {result['h1']} | {result['h1_structure']}
-M15: {result['m15']} | {result['m15_structure']}
-M5: {result['m5']} | {result['m5_structure']}
-
-LIQUIDITY
-M15: {result['m15_sweep']}
-M5: {result['m5_sweep']}
-
-IMBALANCE
-M15: {result['m15_fvg']}
-M5: {result['m5_fvg']}
-
-ALASAN WAIT
-{chr(10).join(result['reason']) if result['reason'] else 'Konfirmasi rule-based terpenuhi'}
-
-ANALISIS GPT
-{gpt_text}
-
-Catatan: Sinyal otomatis berbasis aturan, bukan jaminan profit.
-Periksa chart broker sebelum mengambil keputusan.
-"""
-
-        send_telegram(message.strip())
-        print("Laporan berhasil dikirim ke Telegram.")
-
-    except Exception as e:
-        error_message = f"BRE SMC GPT ERROR\n{str(e)[:800]}"
+        result = analyze(h4, h1, m15, m5)
+        candle_time = m5.index[-1].strftime("%Y-%m-%d %H:%M UTC")
+        signal_key = candle_time + ":" + result["signal"]
 
         try:
-            send_telegram(error_message)
+            gpt_note = ask_gpt(result, candle_time)
+        except Exception as error:
+            gpt_note = "GPT API gagal: " + str(error)[:300]
+
+        if result["signal"] in ("BUY", "SELL"):
+            if signal_key != state.get("last_signal_key"):
+                state["signal_count"] += 1
+                state["last_signal_key"] = signal_key
+
+                state.setdefault("open_trades", []).append({
+                    "time": str(m5.index[-1]),
+                    "direction": result["signal"],
+                    "entry": result["price"],
+                    "sl": result["sl"],
+                    "tp1": result["tp1"]
+                })
+
+                write_csv(
+                    SIGNALS_FILE,
+                    {
+                        "number": state["signal_count"],
+                        "time": candle_time,
+                        "signal": result["signal"],
+                        "entry": result["price"],
+                        "sl": result["sl"],
+                        "tp1": result["tp1"],
+                        "tp2": result["tp2"]
+                    },
+                    ["number", "time", "signal", "entry", "sl", "tp1", "tp2"]
+                )
+
+        message = (
+            "BRE SMC GPT - LAPORAN XAUUSD\n"
+            f"Waktu scan: {now_text()}\n"
+            f"Sumber harga: Yahoo Finance ({SYMBOL})\n"
+            f"Candle M5 tertutup: {candle_time}\n\n"
+            f"KEPUTUSAN: {result['signal']}\n"
+            f"Harga: {result['price']:.3f}\n"
+            f"Bias H4: {result['h4']}\n"
+            f"Bias H1: {result['h1']}\n"
+            f"Liquidity sweep: {result['sweep']}\n"
+            f"BOS: {result['bos']}\n"
+            f"FVG: {result['fvg']} | OB: {result['ob']}\n"
+        )
+
+        if result["signal"] in ("BUY", "SELL"):
+            message += (
+                f"SL simulasi: {result['sl']:.3f}\n"
+                f"TP1 simulasi: {result['tp1']:.3f}\n"
+                f"TP2 simulasi: {result['tp2']:.3f}\n"
+            )
+
+        message += (
+            f"\nAlasan: {result['reason']}\n\n"
+            f"Analisis GPT:\n{gpt_note}\n\n"
+            f"Pengujian: {state['signal_count']}/30 sinyal BUY/SELL.\n"
+            "WAIT tidak dihitung sebagai sinyal trading.\n"
+            "Hasil TP/SL hanya simulasi, bukan transaksi broker."
+        )
+
+        telegram(message)
+        save_state(state)
+
+        log.info("Laporan berhasil dikirim.")
+
+    except Exception as error:
+        log.exception("Scan gagal.")
+
+        try:
+            telegram(
+                "BRE SMC GPT - SCAN GAGAL\n"
+                f"Waktu: {now_text()}\n"
+                f"Error: {str(error)[:2000]}"
+            )
         except Exception:
-            pass
+            log.exception("Telegram juga gagal mengirim notifikasi error.")
 
         raise
 
