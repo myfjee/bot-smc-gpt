@@ -1,5 +1,5 @@
 
-name: BRE SMC GPT Scanner
+name: BRE SMC GPT - XAUUSD 15m
 
 on:
   workflow_dispatch:
@@ -16,34 +16,36 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 8
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      - name: Install libraries
         run: pip install -r requirements.txt
 
       - name: Run BRE SMC GPT
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          OPENAI_MODEL: gpt-6.1-sol
-          TD_SYMBOL: XAU/USD
+          OPENAI_MODEL: gpt-6-luna
+          YAHOO_SYMBOL: XAUUSD=X
         run: python bot_gpt.py
 
       - name: Save history and state
+        if: always()
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state_gpt.json history_gpt.csv
-          git diff --cached --quiet || git commit -m "Update BRE SMC GPT history"
+          git config user.name "BRE SMC Bot"
+          git config user.email "bre-smc-bot@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "Update BRE SMC history"
           git push
